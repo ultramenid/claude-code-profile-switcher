@@ -871,8 +871,11 @@ async function setupApi($: EngineInterface): Promise<string> {
 
 /** Enter in the paste box: the key out of whatever was pasted (a bare key, quoted, or `ANTHROPIC_API_KEY=…`). */
 async function saveApiKey($: EngineInterface, text: string) {
-  const key = /sk-ant-api\d+-[\w-]+/.exec(text)?.[0]
-  if (!key) return $.ui.toast('No Console API key (sk-ant-…) in that · paste it again, or Esc to cancel', { timeoutMs: 6000 })
+  // Any Console key (sk-ant-api03-, a personal key's sk-ant-usr-, whatever comes next), never what can't call Claude as one.
+  const key = /sk-ant-(?!oat|ort|admin)[\w-]+/.exec(text)?.[0]
+  if (!key) return $.ui.toast(/sk-ant-/.test(text)
+    ? "That's a sign-in token or an Admin key, which can't pay for requests · paste an API key from console.anthropic.com → API keys, or Esc to cancel"
+    : 'No Console API key (sk-ant-…) in that · paste it again, or Esc to cancel', { timeoutMs: 6000 })
   await writeSlot($, API, JSON.stringify({ apiKey: key }))
   if (await onApi($)) {
     await approveKey($, key)

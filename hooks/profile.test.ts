@@ -477,6 +477,11 @@ test('API credit comes after every account: pasted in a box, offered when asked,
     props: { title: 'Console API key', isFocused: true, bodyColumns: 80, placement: 'inline', scroll: { offset: 0, bodyRows: 2 }, view: {} } } as any)
   await $.ui.input({ plugin: 'profile', key: 'api-key', text: 'hello' })
   expect(toasts.at(-1)).toContain('No Console API key')
+  await $.ui.input({ plugin: 'profile', key: 'api-key', text: 'sk-ant-oat01-test-0123456789abcdefghij' }) // a login's token is no API key
+  expect(toasts.at(-1)).toContain("can't pay for requests")
+  await $.ui.input({ plugin: 'profile', key: 'api-key', text: 'sk-ant-usr-test-0123456789abcdefghijUSER' }) // a personal Console key
+  expect(toasts.at(-1)).toContain('✓ api saved: Console API key …USER')
+  await run($, 'add api') // the box again, for another key over that one
   await $.ui.input({ plugin: 'profile', key: 'api-key', text: ` ANTHROPIC_API_KEY="${KEY}"\n` }) // the key out of a copied line
   expect(toasts.at(-1)).toBe('✓ api saved: Console API key …WXYZ · billed only once every account is out of usage')
   expect(panes.has('profile-api-key')).toBe(false)
