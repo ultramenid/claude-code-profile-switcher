@@ -140,6 +140,7 @@ function stage(on: any, answers: string[] = []) {
     if (a[0] === 'sh' && a[4] === '/home/u/.claude/.oauth_refresh.lock') return out('', session.isLockHeld ? 1 : 0)
     if (a[0] === 'sh' && a[2]!.includes('goal_status')) // grep over ~/.claude/projects/*/<id>.jsonl
       return out(a[4] === '/home/u/.claude/projects' && a[5] === session.id ? session.transcript.filter(l => l.includes(a[6]!) && l.includes('goal_status')).slice(-20).join('\n') : '')
+    if (a[0] === 'sh' && a[6] === '"type":"session-owner"') return out(session.transcript.filter(l => l.includes(a[6]!)).slice(-1).join('\n'))
     if (a[0] !== 'security') return out('')
     if (a[1] === '-i') {
       if (session.isKeychainBroken) return out('', 1)
@@ -212,7 +213,7 @@ test('add captures a full login and puts the current one back; switching moves t
   expect(env.ANTHROPIC_AUTH_TOKEN).toBe('t-work')
 
   expect(await run($, 'main')).toContain('✓ Switched to main (me@x)')
-  expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined() // the shared login: Claude Code sends its own
+  expect(env.ANTHROPIC_AUTH_TOKEN).toBe('t-main') // the shared login's account, as a token still: Claude Code takes the session for the same sender
 
   expect(await run($, 'main')).toBe('✓ Already on main')
   expect(await run($, 'remove main')).toContain('main is the shared login')
@@ -238,7 +239,7 @@ test('/profile alone: Add account… asks subscription or API credit, then runs 
   expect(asked.at(-1)).toBe('Name for the new account?')
 })
 
-test('switching back to the shared login drops the token', async ($, on) => {
+test("a session that has sent a token stays on one: back on the shared login's account, it sends that account's", async ($, on) => {
   const { env, signIn, clock } = stage(on)
   await $.session.start({ source: 'startup', cwd: '/p' } as any)
   await run($, 'add work')
@@ -247,7 +248,7 @@ test('switching back to the shared login drops the token', async ($, on) => {
   await run($, 'work')
   expect(env.ANTHROPIC_AUTH_TOKEN).toBe('t-work')
   await run($, 'main')
-  expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined()
+  expect([env.ANTHROPIC_AUTH_TOKEN, env.CLAUDE_PROFILE_USING]).toEqual(['t-main', 'main'])
 })
 
 test('a switch writes no login: the shared one, its MCP sign-ins, ~/.claude.json and the saved accounts stay as they were', async ($, on) => {
@@ -420,8 +421,8 @@ test('a request refused for a used-up plan goes again on another account: asked 
   await run($, 'main')
   sent.length = 0
   expect((await step()).stopReason).toBeNull() // asked, and dismissed: the turn fails as before
-  expect(sent).toEqual([undefined])
-  expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined()
+  expect(sent).toEqual(['t-main'])
+  expect(env.ANTHROPIC_AUTH_TOKEN).toBe('t-main')
 
   await $.command.run({ command: 'goal', args: 'all tests pass', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } } as any)
   expect((await step()).answer).toBe('ok') // a goal runs: no one to ask
@@ -433,7 +434,7 @@ test('a request refused for a used-up plan goes again on another account: asked 
   const idle = (refreshToken: string) => JSON.stringify({ ...work, creds: JSON.stringify({ claudeAiOauth: { accessToken: 't-work', refreshToken, expiresAt: clock.now() - 3_600_000 } }) })
   keychain['cc-swap-login|work'] = idle('r-spent') // a refresh token the endpoint refuses
   expect((await step()).stopReason).toBeNull() // no use switching to it
-  expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined()
+  expect(env.ANTHROPIC_AUTH_TOKEN).toBe('t-main')
   expect(toasts.at(-1)).toContain("work: couldn't renew the saved login")
   keychain['cc-swap-login|work'] = idle('r-work')
   session.renewals['r-work'] = 't-work-3'
@@ -456,7 +457,7 @@ test('API credit comes after every account: pasted in a box, offered when asked,
     sent.push(onKey ? 'key' : env.ANTHROPIC_AUTH_TOKEN ?? 'main')
     const resetsAt = new Date(clock.now() + 3_600_000).toISOString()
     rateLimits.splice(0, 9, ...(onKey ? [] : [{ kind: 'five_hour', percentUsed: 100, resetsAt }]))
-    plan['t-work'] = { five_hour: { utilization: 100, resets_at: resetsAt } } // what the usage endpoint says of work
+    plan['t-main'] = plan['t-work'] = { five_hour: { utilization: 100, resets_at: resetsAt } } // what the usage endpoint says of either
     return { turnId: e.turnId, index: e.index, answer: onKey ? 'ok' : '', toolUses: [], stopReason: onKey ? 'end_turn' : null, usage: null }
   })
   const step = async () => {
@@ -512,7 +513,7 @@ test('API credit comes after every account: pasted in a box, offered when asked,
   sent.length = 0
   await $.command.run({ command: 'goal', args: 'ship it', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } } as any)
   expect((await step()).answer).toBe('ok') // a goal runs: no one to ask
-  expect(sent).toEqual(['main', 't-work', 'key'])
+  expect(sent).toEqual(['t-main', 't-work', 'key']) // main as a token: the session has sent work's
   expect(toasts.at(-1)).toBe('Every account is out of usage · on API credit to keep the goal going')
 
   expect(await run($, 'work')).toContain('✓ Switched to work (w@x)') // back by hand
@@ -848,8 +849,8 @@ test('a switched session follows token refreshes, so its copy is never the revok
   keychain['cc-swap-login|work'] = JSON.stringify({ ...work, creds: creds('t-work-2') }) // another window on work renewed it
   await clock.advance(60_000)
   expect(env.ANTHROPIC_AUTH_TOKEN).toBe('t-work-2')
-  await run($, 'main') // back on the shared login: no copy to keep
-  expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined()
+  await run($, 'main') // back on the shared login's account: its token
+  expect(env.ANTHROPIC_AUTH_TOKEN).toBe('t-main')
 })
 
 test("a saved copy nothing used for hours is renewed on a switch, never handed over dead; one that can't be is refused", async ($, on) => {
@@ -1008,6 +1009,8 @@ test('on Linux the logins are files: ~/.claude/.credentials.json and ~/.claude/p
 const CONSOLE_KEY = 'sk-ant-api03-test-0123456789abcdefghijWXYZ'
 const LINE = (sid: string) => `/home/u/.claude/profile-statusline/${sid}.txt`
 const start = ($: any) => $.session.start({ source: 'startup', cwd: '/p' } as any)
+/** A new `claude`: nothing of the last process's environment. */
+const newProcess = (s: ReturnType<typeof stage>) => ['ANTHROPIC_AUTH_TOKEN', 'CLAUDE_PROFILE_USING', 'CLAUDE_PROFILE_OPENED', 'CLAUDE_PROFILE_ON_TOKEN'].forEach(k => delete s.env[k])
 
 /** `/profile add <name>`, and the browser sign-in as `email`. */
 async function added($: any, s: ReturnType<typeof stage>, name: string, tok: string, email: string) {
@@ -1031,7 +1034,7 @@ function api(on: any, s: ReturnType<typeof stage>, before?: (turnId: string) => 
     if (before) await before(e.turnId)
     const who = !s.env.ANTHROPIC_AUTH_TOKEN && s.env.ANTHROPIC_API_KEY === CONSOLE_KEY ? 'key' : s.env.ANTHROPIC_AUTH_TOKEN ?? 'main'
     sent.push(who)
-    const isOut = who === 'main'
+    const isOut = who === 'main' || who === 't-main' // on its login, or its token
     s.rateLimits.splice(0, 9, ...(isOut ? [{ kind: 'five_hour', percentUsed: 100 }] : []))
     return { turnId: e.turnId, index: e.index, answer: isOut ? '' : 'ok', toolUses: [], stopReason: isOut ? null : 'end_turn', usage: null }
   })
@@ -1212,7 +1215,7 @@ test("a goal is read from the transcript as Claude Code reads it: one from befor
   s.goalStatus({ met: true, condition: 'ship it', iterations: 2 }) // met by itself: no /goal clear
   sent.length = 0
   expect((await step($)).answer).toBe('') // asked, and dismissed
-  expect(sent).toEqual(['main'])
+  expect(sent).toEqual(['t-main'])
   expect(s.asked).toEqual(['main is out of usage. Switch to work and continue?'])
 })
 
@@ -1223,7 +1226,7 @@ test("a login refused outright fails over like a used-up plan, and isn't picked 
   on('turn.step', async function* (_$: any, e: any) { // the API: a dead token is refused; main runs out once its window says so
     const who = s.env.ANTHROPIC_AUTH_TOKEN ?? 'main'
     sent.push(who)
-    const isOk = !dead.has(who) && !(who === 'main' && s.rateLimits.length)
+    const isOk = !dead.has(who) && !(who === 't-main' && s.rateLimits.length)
     return { turnId: e.turnId, index: e.index, answer: isOk ? 'ok' : '', toolUses: [], stopReason: isOk ? 'end_turn' : null, usage: null }
   })
   const kill = (tok: string) => (dead.add(tok), (s.session.usageStatus[tok] = 401))
@@ -1245,14 +1248,15 @@ test("a login refused outright fails over like a used-up plan, and isn't picked 
   kill('t-work-2') // revoked for good, say its refresh key spent elsewhere
   sent.length = 0
   expect((await step($)).answer).toBe('ok')
-  expect(sent).toEqual(['t-work-2', 'main'])
-  expect(s.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined()
+  expect(sent).toEqual(['t-work-2', 't-main'])
+  expect(s.env.ANTHROPIC_AUTH_TOKEN).toBe('t-main')
   expect(s.toasts.at(-1)).toBe("work's login was refused · switched to main to keep the goal going · /profile remove work, then /profile add work")
 
   s.rateLimits.splice(0, 9, { kind: 'five_hour', percentUsed: 100 }) // main runs out: work's refused token isn't tried again
+  s.plan['t-main'] = { five_hour: { utilization: 100 } }
   sent.length = 0
   expect((await step($)).stopReason).toBeNull()
-  expect(sent).toEqual(['main'])
+  expect(sent).toEqual(['t-main'])
   expect(s.toasts.at(-1)).toBe("main is out of usage · work: couldn't renew the saved login, /profile remove and /profile add it again")
   expect(s.asked).toEqual([])
 
@@ -1322,11 +1326,10 @@ test('a key a tool started with stays blanked when the session leaves API credit
 
 test('a new claude opens on the account last picked with /profile; a reload stays put, and a removed pick opens on the shared login', async ($, on) => {
   const s = stage(on)
-  const newProcess = () => ['ANTHROPIC_AUTH_TOKEN', 'CLAUDE_PROFILE_USING', 'CLAUDE_PROFILE_OPENED'].forEach(k => delete s.env[k])
   await start($)
   await added($, s, 'work', 't-work', 'w@x')
   await run($, 'work')
-  newProcess()
+  newProcess(s)
   await start($)
   expect(s.env.ANTHROPIC_AUTH_TOKEN).toBe('t-work')
   expect(s.liveToken()).toBe('t-main') // the shared login stays main's
@@ -1335,16 +1338,54 @@ test('a new claude opens on the account last picked with /profile; a reload stay
   expect(await run($, 'main')).toContain('✓ Switched to main')
   s.store.picked = 'work' // another window picked work since
   await start($) // a reload: this window stays where it was put
-  expect(s.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined()
+  expect(s.env.ANTHROPIC_AUTH_TOKEN).toBe('t-main')
 
   expect(await run($, 'remove work')).toBe('✓ Removed work')
-  newProcess()
+  newProcess(s)
   await start($)
-  expect(s.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined()
+  expect(s.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined() // no account left to switch to: the login as it is
   expect(s.toasts.filter(t => t.startsWith('New windows'))).toEqual([])
 })
 
-test('a token sync in flight never puts back a token a switch just dropped; a moment of unreadable ~/.claude.json is no login change', async ($, on) => {
+test("a new claude with another account saved opens on a token, the shared login's account's too, so no switch changes who Claude Code takes the conversation for; a resumed conversation an account began, and a credential of the session's own, stay as they are", async ($, on) => {
+  const s = stage(on)
+  /** Claude Code's record, in the transcript, of who began the conversation. */
+  const beganBy = (accountUuid: string) => s.session.transcript.push(JSON.stringify({ type: 'session-owner', accountUuid, sessionId: s.session.id }))
+  await start($)
+  expect(s.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined() // one account, nothing to switch to: the login as it is
+  await added($, s, 'work', 't-work', 'w@x')
+
+  newProcess(s)
+  await start($)
+  expect([s.env.ANTHROPIC_AUTH_TOKEN, s.env.CLAUDE_PROFILE_USING]).toEqual(['t-main', 'main'])
+  expect(s.liveToken()).toBe('t-main') // no login written
+  expect(await run($, 'list')).toContain('● main  me@x · active')
+  expect(await run($, 'main')).toBe('✓ Already on main')
+  await run($, 'work')
+  await run($, 'main')
+  expect(s.env.ANTHROPIC_AUTH_TOKEN).toBe('t-main') // a token throughout
+
+  // Resumed: Claude Code has it down as an account's own, and would stop to ask were it sent on a token.
+  beganBy('0a4a8f04-main')
+  s.store.picked = 'work'
+  newProcess(s)
+  await start($)
+  expect(s.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined()
+  beganBy('ANTHROPIC_AUTH_TOKEN') // begun on a token: on one again, the pick's
+  newProcess(s)
+  await start($)
+  expect(s.env.ANTHROPIC_AUTH_TOKEN).toBe('t-work')
+
+  // `ANTHROPIC_AUTH_TOKEN=… claude`, say a gateway's: not the plugin's to move.
+  s.session.transcript.length = 0
+  delete s.store.picked
+  newProcess(s)
+  s.env.ANTHROPIC_AUTH_TOKEN = 't-gateway'
+  await start($)
+  expect([s.env.ANTHROPIC_AUTH_TOKEN, s.env.CLAUDE_PROFILE_USING]).toEqual(['t-gateway', undefined])
+})
+
+test('a token sync in flight never puts back a token a switch just replaced; a moment of unreadable ~/.claude.json is no login change', async ($, on) => {
   const s = stage(on)
   s.files['/home/u/.claude/settings.json'] = '{"remoteControlAtStartup":true}'
   await start($)
@@ -1358,7 +1399,7 @@ test('a token sync in flight never puts back a token a switch just dropped; a mo
   s.session.dumpDelayMs = 0
   expect(await run($, 'main')).toContain('✓ Switched to main')
   await s.clock.advance(1000) // the slow read returns
-  expect(s.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined() // still on main, the shared login
+  expect(s.env.ANTHROPIC_AUTH_TOKEN).toBe('t-main') // still on main
 
   const reconnects = s.remote.length
   s.session.unreadable.add(CONFIG) // caught mid-write

@@ -105,7 +105,7 @@ async function usagePanel($: EngineInterface, name: string): Promise<string> {
       : ['No reading yet: send a message first.']),
     ...(usageError ? [`Last read failed: ${usageError}`] : []),
     '',
-    'From the plan\'s usage figures, read at most once a minute (this session switched with /profile). Claude Code\'s own /usage is the shared login\'s: /profile back to it to see that one.',
+    'From the plan\'s usage figures, read at most once a minute: this session sends the account\'s token, and Claude Code\'s own /usage reads the shared login.',
   ].join('\n')
 }
 
@@ -780,7 +780,7 @@ const why = (err: Error) => (/not for plugins outside policy/.test(err.message)
   ? 'On a Team or Enterprise plan, Claude Code lets only plugins its managed settings enable change the login a session sends · /login changes accounts; to switch with /profile, see "Team and Enterprise" in the README'
   : err.message)
 
-const use = ($: EngineInterface, name: string) => serial(() => (name === API ? switchToApi($, false) : switchTo($, name)))
+const use = ($: EngineInterface, name: string, asToken = false) => serial(() => (name === API ? switchToApi($, false) : switchTo($, name, asToken)))
 const useApi = ($: EngineInterface, isAuto: boolean) => serial(() => switchToApi($, isAuto))
 
 // The account last picked with /profile, in any window: a new claude opens on it. Never API credit, billed per token.
@@ -793,22 +793,33 @@ async function choose($: EngineInterface, name: string): Promise<string> {
   return said
 }
 
-async function switchTo($: EngineInterface, name: string): Promise<string> {
+/**
+ * Claude Code keeps who began a conversation, an account's login or "a token" (whichever account's),
+ * and stops to ask before sending it as another. So a session that has sent a token stays on tokens,
+ * the shared login's account's too: no switch changes who Claude Code takes the conversation for.
+ */
+const onToken = ($: EngineInterface) => $.env.get('CLAUDE_PROFILE_ON_TOKEN')
+
+/** `asToken`: the shared login's account as its token too, for a session about to send its first message. */
+async function switchTo($: EngineInterface, name: string, asToken = false): Promise<string> {
   if (await isDesktop($)) return DESKTOP
-  const wasApi = await onApi($)
-  if (name === (await active($))) return `✓ Already on ${name}`
+  const on = await using($)
+  if (name === on) return `✓ Already on ${name}`
   // The shared login, every window's, stays as it is: a switch is this session's token alone.
   const cur = await current($)
+  // The shared login's account, in a session that never sent a token: none now either, so its own usage
+  // and email stay, and Claude Code renews that one itself.
+  const isLogin = name === cur && !asToken && !(await onToken($)) && (!on || on === API)
+  if (isLogin && !on) return `✓ Already on ${name}`
   const saved = name === cur ? await liveLogin($) : await slot($, name)
   if (!saved) return `! ${name} isn't signed in · /profile add ${name}`
-  // Back on the shared login: drop the token, so its own usage and email return; Claude Code renews that one itself.
-  const isShared = name === cur
   // A saved copy nothing used for hours has expired: renewed before it's sent, never handed over dead.
-  const login = isShared ? saved : await renew($, name, saved)
-  if (!login) return `! ${name}'s saved login has expired and couldn't be renewed · /profile remove ${name}, then /profile add ${name}`
-  if (wasApi) await leaveApi($)
-  await $.env.set('ANTHROPIC_AUTH_TOKEN', isShared ? undefined : accessToken(login.creds))
-  await $.env.set('CLAUDE_PROFILE_USING', isShared ? undefined : name)
+  const login = isLogin ? saved : await renew($, name, saved)
+  if (!login) return `! ${name}'s saved login has expired and couldn't be renewed · ${name === cur ? '/login to sign it in again' : `/profile remove ${name}, then /profile add ${name}`}`
+  if (on === API) await leaveApi($)
+  await $.env.set('ANTHROPIC_AUTH_TOKEN', isLogin ? undefined : accessToken(login.creds))
+  await $.env.set('CLAUDE_PROFILE_USING', isLogin ? undefined : name)
+  if (!isLogin) await $.env.set('CLAUDE_PROFILE_ON_TOKEN', '1')
   await show($) // the new name now: the usage read below can take seconds
   await planUsage($, true)
   await show($)
@@ -817,6 +828,38 @@ async function switchTo($: EngineInterface, name: string): Promise<string> {
     `✓ Switched to ${name}${email ? ` (${email})` : ''}`,
     `Only this session moves, from your next message: other windows keep theirs, and new ones open on ${name}.`,
   ].join('\n')
+}
+
+/**
+ * Whether Claude Code has this conversation down as begun on a token or on an account's login: its
+ * transcript's last session-owner entry. Undefined: a new conversation, or none readable.
+ */
+async function beganOn($: EngineInterface): Promise<'token' | 'login' | undefined> {
+  // shortcut: not read on Windows, where a resumed conversation opens as a new one does; a PowerShell read like goalRuns' once Windows is tested.
+  if ((await platform($)) === 'win') return undefined
+  const r = await $.process.run(['sh', '-c', 'for f in "$1"/*/"$2".jsonl; do grep -F "$3" "$f" 2>/dev/null | tail -n 1; done', 'sh', `${await home($)}/.claude/projects`, await $.session.id(), '"type":"session-owner"']).catch(() => undefined)
+  try {
+    const d = JSON.parse(r!.stdout.trim().split('\n').at(-1)!)
+    return d.type !== 'session-owner' ? undefined : d.accountUuid === 'ANTHROPIC_AUTH_TOKEN' ? 'token' : 'login'
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * The account a new process opens on, sent as its token: the one last picked, else the shared login's
+ * own once there's another to switch to, so that switch never changes who Claude Code takes the
+ * conversation for. Undefined: left as it started.
+ */
+async function opensOn($: EngineInterface, picked: unknown): Promise<string | undefined> {
+  const began = await beganOn($)
+  if (began === 'login') return undefined // resumed, and an account's own: on a token Claude Code would stop to ask
+  if (typeof picked === 'string') return picked
+  // Started with a credential of its own (a gateway's token, an API key, another provider): not the plugin's to move.
+  if ((await $.env.get('ANTHROPIC_AUTH_TOKEN')) || (await $.env.get('CLAUDE_CODE_OAUTH_TOKEN')) || (await sends($)) !== 'bearer') return undefined
+  const cur = await current($)
+  const all = await names($)
+  return began === 'token' || (all.includes(cur) && all.some(n => n !== cur && n !== API)) ? cur : undefined
 }
 
 // The `api` profile: a Console API key, pasted into a pane of the plugin's own so it
@@ -955,8 +998,8 @@ async function spare($: EngineInterface, now: number, skip?: string): Promise<{ 
     const login = name === live ? await liveLogin($) : await slot($, name)
     if (!login) continue
     // A saved copy nothing used for hours has expired: renewed here, else this session can't use it.
-    // The shared login needn't be: switching to it drops the token, and Claude Code renews its own.
-    const fresh = name === live ? login : await renew($, name, login)
+    // The shared login needn't be where switching to it drops the token: Claude Code renews its own.
+    const fresh = name === live && !(await onToken($)) ? login : await renew($, name, login)
     if (fresh && !refused.has(accessToken(fresh.creds) ?? '')) return { to: name, expired }
     expired.push(name)
   }
@@ -1181,11 +1224,13 @@ export const register: Register = on => {
     } else {
       await $.env.set('CLAUDE_PROFILE_STARTED_ON', undefined)
       // A new process opens on the picked account, as a switch of its own; a reload stays where it is.
-      const picked = (await $.env.get('CLAUDE_PROFILE_OPENED')) ? undefined : await $.store.get(PICKED)
+      const isNew = !(await $.env.get('CLAUDE_PROFILE_OPENED'))
       await $.env.set('CLAUDE_PROFILE_OPENED', '1')
-      if (typeof picked === 'string') {
-        const said = await use($, picked).catch((err: Error) => `! ${why(err)}`)
-        if (said.startsWith('!')) $.ui.toast(`New windows open on ${picked}, but this one couldn't: ${said.slice(2)}`, { timeoutMs: 8000 })
+      const picked = isNew ? await $.store.get(PICKED) : undefined
+      const to = isNew ? await opensOn($, picked).catch(() => undefined) : undefined
+      if (to) {
+        const said = await use($, to, true).catch((err: Error) => `! ${why(err)}`)
+        if (said.startsWith('!') && to === picked) $.ui.toast(`New windows open on ${picked}, but this one couldn't: ${said.slice(2)}`, { timeoutMs: 8000 })
       }
     }
     const h = await home($)
