@@ -1324,6 +1324,23 @@ test('a key a tool started with stays blanked when the session leaves API credit
   expect(JSON.stringify(await printed)).not.toContain(CONSOLE_KEY)
 })
 
+test('a billing refusal on API credit goes back to an account with usage and says why', async ($, on) => {
+  const s = stage(on)
+  on('classic.StopFailure', () => ({ value: {} }))
+  await start($)
+  await added($, s, 'work', 't-work', 'w@x')
+  s.keychain['cc-swap-login|api'] = JSON.stringify({ apiKey: CONSOLE_KEY })
+  await $.classic.StopFailure({ error: 'billing_error' }) // on main: not the key's
+  expect(s.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined()
+  expect(await run($, 'api')).toContain('✓ Switched to api')
+  await $.classic.StopFailure({ error: 'rate_limit' }) // another kind: stays
+  expect(s.env.ANTHROPIC_API_KEY).toBe(CONSOLE_KEY)
+  await $.classic.StopFailure({ error: 'billing_error' })
+  expect(s.env.ANTHROPIC_API_KEY).toBeUndefined()
+  expect(s.toasts.at(-1)).toContain('Credit balance too low')
+  expect(s.toasts.at(-1)).toMatch(/switched back to (main|work), send your message again$/)
+})
+
 test('a new claude opens on the account last picked with /profile; a reload stays put, and a removed pick opens on the shared login', async ($, on) => {
   const s = stage(on)
   await start($)

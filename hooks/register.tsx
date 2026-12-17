@@ -1110,7 +1110,7 @@ async function failover($: EngineInterface): Promise<boolean> {
     : ` · ${isMoved ? '' : `/profile ${cur}, then `}/profile remove ${from}, then /profile add ${from}`
   const others = isDead ? 'every other account is out of usage' : 'so is every other account'
   const { to, expired } = await spare($, now, from)
-  const key = await apiKey($)
+  const key = await apiKey($).then(k => (k && !refused.has(k) ? k : undefined)) // a key refused for billing isn't offered again
   const dead = expired.length ? ` · ${expired.join(', ')}: couldn't renew the saved login, /profile remove and /profile add it again` : ''
   if (!to && !key) {
     $.ui.toast(`${lead}${expired.length ? '' : `, and ${others}`}${fix(false)}${dead}`, { timeoutMs: 8000 })
@@ -1343,6 +1343,22 @@ export const register: Register = on => {
       await show($)
     })
     return next(e)
+  })
+
+  // "Credit balance too low" on the Console key, though its organization has credit: a Team plan's monthly
+  // API credit pays for the API and `claude -p`, not an interactive window. Back to an account with usage,
+  // said plainly, and no failover picks the key again in this window.
+  on('classic.StopFailure', async ($, e, next) => {
+    const r = await next(e)
+    if (e.error !== 'billing_error' || !(await onApi($))) return r
+    const key = await apiKey($)
+    if (!key) return r
+    refused.add(key)
+    const lead = `Anthropic refused the Console key …${key.slice(-4)} for this window ("Credit balance too low"). It works for the API and claude -p, not interactive Claude Code; a Team plan's monthly API credit can't pay for that`
+    const { to } = await spare($, await $.clock.now())
+    const said = to ? await use($, to) : undefined
+    $.ui.toast(said?.startsWith('✓') ? `${lead} · switched back to ${to}, send your message again` : `${lead} · every account is out of usage: /profile <name> once one resets`, { timeoutMs: 12000 })
+    return r
   })
 
   // A conversation ends (exit, /clear, a resume): its keys go, and the next one's status line is drawn.
